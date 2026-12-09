@@ -1215,6 +1215,7 @@ def watch_recordings(
     subdir: str = ANALYSIS_SUBDIR,
     first_date: Optional[date] = None,
     newest_day_first: bool = False,
+    update_results: bool = True,
 ) -> None:
     """Analizuje kolejno każde nowe nagranie zaraz po jego zakończeniu.
 
@@ -1237,9 +1238,15 @@ def watch_recordings(
             subdir,
             newest_day_first,
         )
-        update_day_results(
-            camera_dir, first_date, now.date(), analysis_dir, subdir, failed_results
-        )
+        if update_results:
+            update_day_results(
+                camera_dir,
+                first_date,
+                now.date(),
+                analysis_dir,
+                subdir,
+                failed_results,
+            )
         if video is None:
             sleep(poll_seconds)
             continue
@@ -1251,9 +1258,15 @@ def watch_recordings(
             _mark_analyzed(video, "blad", analysis_dir, subdir)
         else:
             _mark_analyzed(video, "ok", analysis_dir, subdir)
-        update_day_results(
-            camera_dir, first_date, clock().date(), analysis_dir, subdir, failed_results
-        )
+        if update_results:
+            update_day_results(
+                camera_dir,
+                first_date,
+                clock().date(),
+                analysis_dir,
+                subdir,
+                failed_results,
+            )
 
 
 def _terminate(_signum: int, _frame: object) -> None:

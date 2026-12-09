@@ -714,6 +714,30 @@ class SquirrelExitPrototypeTests(unittest.TestCase):
             ["10-00-00.mkv\tok", "10-30-00.mkv\tblad", "11-00-00.mkv\tok"],
         )
 
+    def test_watch_can_disable_daily_result_generation(self) -> None:
+        now = datetime(2026, 10, 27, 20, 0, 0)
+        with TemporaryDirectory() as directory:
+            camera_dir = Path(directory) / "recordings"
+            camera_dir.mkdir()
+
+            def stop(_seconds: float) -> None:
+                raise KeyboardInterrupt
+
+            with patch(
+                "mcrwac.analysis.squirrel_exit_prototype.update_day_results"
+            ) as update_results:
+                with self.assertRaises(KeyboardInterrupt):
+                    watch_recordings(
+                        camera_dir,
+                        lambda _video: None,
+                        analysis_dir=Path(directory) / "analysis",
+                        clock=lambda: now,
+                        sleep=stop,
+                        update_results=False,
+                    )
+
+            update_results.assert_not_called()
+
     def test_selects_recordings_by_start_time_in_file_name(self) -> None:
         names = ["12-59-59.mkv", "13-00-08.mkv", "16-30-00.mkv", "17-00-00.mkv",
                  "17-00-05.mkv", "13-00-08-5-25.mkv", "notes.txt"]

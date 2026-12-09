@@ -3,9 +3,9 @@
 ## Jak zacząć (kolejność)
 
 1. **Zdefiniuj cel jednym zdaniem.** Co ma wykryć kamera POE1 (obiekt, zdarzenie, pora dnia) i co ma się stać po wykryciu: klip, powiadomienie ntfy, tylko CSV?
-: Jest budka, mniej więcej prostokątna , do znalezienia i trzeba wykrywać małe ptaki które na niej siadają, na powierzchni "prostokąta" ale też i na jego krawędziach. 
-Przykładowe obrazki dostaniesz... 
-Wynikiem ma być klip od wykrycia ptaszka, długi 1 minuta, csv niech będzie
+: Jest budka, mniej więcej prostokątna, do znalezienia; trzeba wykrywać małe
+ptaki siadające na niej i na jej krawędziach. Aktualny wynik to raporty CSV
+bez zapisywania klipów MKV ani obrazów JPG.
 2. **Zbierz 5–10 próbek.** Pliki z wykrytym zdarzeniem, bez niego i trudne (noc, deszcz, zmiana oświetlenia). Każdy z krótkim opisem, co dzieje się w której sekundzie. To najważniejszy krok, bo bez prawdy odniesienia nie da się stroić ani sprawdzić fałszywych alarmów.
 Przykładowe obrazki dostaniesz... pytanie czy musza to być klatki filmu czy wystarczy pełny printscreen - dużo łatwiej dla mnie!
 3. **Zbadaj kadr przed pisaniem kodu.** Ruch kamery, rozmiar obiektu, oświetlenie, stałe obszary. Z tego ma wynikać metoda (różnica tła, detekcja ruchu, model), a nie z założeń z POE_BRAMA.
@@ -36,64 +36,49 @@ Kamera może się przesunąć, mogę zadbać by była mniej więcej po środku k
        --output /tmp/poe1-review.csv
      ```
      Otrzymasz `/tmp/poe1-review.csv` i `/tmp/poe1-review_events.csv`.
-     Po wykryciu spójnej grupy zmian (przerwa krótsza niż 0,25 s) analiza
-     wstrzymuje skanowanie, zapisuje klip od 1 s przed szczytem zmiany do 5 s
-     po nim, a potem kontynuuje. Wyniki z opóźnień 1/3 klatek w tej samej
-     grupie dają jeden klip. Domyślny katalog to
-     `/opt/cameras/recordings/analysis/<data-z-katalogu-nagrania>/POE1_sikorki/`; można go
-     zmienić przez `--clips-dir`. Klip trwa domyślnie 3 s (1 s przed + 2 s po
-     szczycie; `--clip-before`, `--clip-after`). Po zapisaniu klipu analiza
-     pomija kolejne 3 s (`--skip-after`), żeby sąsiednie klipy nie pokazywały
-     tych samych momentów. Nazwa klipu zawiera czas zdarzenia relatywny od początku
-     pliku w formacie `MM_SS`, np. `15-22-28_candidate_001_07_04.mkv`
-     oznacza 7 min 4 s nagrania.
-     W wierszu zdarzenia są czas początku/końca względem pliku, czas
-     największej zmiany, rozmiar największego obszaru i liczba zmienionych
-     pikseli. `--lags 1 3` (domyślnie; np. `--lags 1 3 5` daje czulszy, wolniejszy wariant); czasy są sekundami od początku
-     nagrania. Współrzędne wielokąta można podać jawnie przez
-     `--polygon x1 y1 x2 y2 x3 y3 ...`; domyślnie używany jest obrys powyżej.
-     Domyślny obszar to ciemne podbicie dachu (współrzędne
-     `(1088,605) (1318,564) (1462,1133) (1258,1187)` dla kadru 2560×1440),
-     ustawione względem prawego dolnego rogu dachu. Kamera przesuwa się w ciągu
-     dnia o kilka pikseli, więc każdą klatkę dopasowuje się wzorzec rogu
-     (`mcrwac/analysis/reference/poe1_roof_corner.png`, krawędzie, okno ±8 px;
-     co 5 s i po utracie okno ±60 px) i przesuwa wielokąt o różnicę ≥2 px
-     (wtedy historia klatek jest czyszczona). Przy dopasowaniu słabszym niż 0,35
-     (noc, mgła) zostaje ostatnie położenie. W logu: `Roof corner ... shift`.
-     W podkatalogu `visualizations/` zapisywany jest też obraz ROI
-     (`<nagranie>_roi.jpg`) oraz obraz szczytowej klatki każdego przedziału
-     (`<nagranie>_lagN_candidate_...jpg`). W tych drugich czerwone piksele
-     oznaczają różnicę jasności `>20`, zielony obszar to największy spójny
-     komponent, a żółty obrys pokazuje maskowany ROI.
+     Analiza skanuje wszystkie klatki; kandydaci oddzieleni przerwą do 3 s
+     tworzą jedną grupę. Każdy z trzech stałych obszarów jest oceniany
+     niezależnie, tymi samymi progami i opóźnieniami `--lags 1 3`.
+     Domyślne prostokąty dla kadru 2560×1440 to:
+     czerwony `(1547,848)-(2317,1310)`, żółty `(1849,510)-(1875,739)`
+     i zielony `(1873,480)-(1943,514)`. Nie są przesuwane za kamerą.
+     Można zastąpić je jednym własnym wielokątem przez
+     `--polygon x1 y1 x2 y2 x3 y3 ...`.
+     Domyślny katalog raportów CSV to
+     `/opt/cameras/recordings/analysis/<data-z-katalogu-nagrania>/POE1_sikorki/`;
+     można go zmienić przez `--output-dir` (alias `--clips-dir`).
+     Nie są zapisywane obrazy podglądu, klipy kandydatów ani dzienny film
+     `result_...mkv`. Wiersze zdarzeń zawierają nazwę obszaru, czasy początku
+     i końca, szczytową zmianę, decyzję i powód; kolumny `clip_file` oraz
+     `visualization_file` pozostają puste.
      Aby po kolei przetworzyć wszystkie pliki MKV z katalogu, podaj katalog
-     zamiast pojedynczego nagrania (CSV i klipy trafią do katalogu analizy):
+     zamiast pojedynczego nagrania (raporty CSV trafią do katalogu analizy):
      ```bash
      ./venv_motion/bin/python -u -m mcrwac.analysis.poe1_bird_motion \
        /opt/cameras/recordings/POE1/2026-10-27 \
-       --clips-dir /opt/cameras/recordings/analysis/2026-10-27/POE1_sikorki
+       --output-dir /opt/cameras/recordings/analysis/2026-10-27/POE1_sikorki
      ```
      **Śnieżenie (świt/zmierzch/noc):** dla plików zachodzących na okolice
      wschodu/zachodu (wg `config/recording_config.yaml`, ±90 min) program
-     mierzy udział zmienionych pikseli w wielokącie (mediana z 5 par klatek;
+     mierzy udział zmienionych pikseli w sumie trzech obszarów (mediana z 5 par klatek;
      próg 1,5%, czysty obraz dzienny <0,5%). Próbkuje co 60 s, a granice
      śnieg/czysto zawęża wyszukiwaniem binarnym (do ~2 s). Analizowane są
-     tylko czyste fragmenty, w logu: `Noise scan ...`. Pliki z samego dnia
+     tylko czyste      fragmenty, w logu: `Noise scan ...`. Pliki z samego dnia
      pomija skan; `--no-noise-filter` go wyłącza.
    - Każdy przedział kandydujący jest oceniany na szczytowej klatce. Liczba
      zmienionych pikseli oznacza tu piksele, których jasność zmieniła się o
      ponad 20 poziomów. Program odrzuca zdarzenie, gdy ich liczba `> 5000`,
      gdy jest `500–5000` i największy spójny obszar stanowi `< 35%` tych zmian,
-     albo gdy największy spójny obszar ma `> 2000 px`. Pozostałe zapisuje jako
-     interesujące klipy. Decyzja, powód, liczba zmian i procentowy udział
-     największego spójnego obszaru są w pliku `*_motion_events.csv` obok
-     pomiarów klatka-po-klatce. Wiersze są posortowane po czasie zdarzenia;
-     kolumna `clip_file` wskazuje klip (pusta dla odrzuconych), a
-     `visualization_file` obraz w `visualizations/`. Są to progi eksperymentalne; np. bardzo bliska
+     albo gdy największy spójny obszar ma `> 2000 px`. Decyzja, powód, liczba
+     zmian i procentowy udział największego spójnego obszaru są w pliku
+     `*_motion_events.csv` obok pomiarów klatka-po-klatce. Wiersze są
+     posortowane po czasie; kolumny `clip_file` i `visualization_file` są
+     puste. Są to progi eksperymentalne; np. bardzo bliska
      sikorka może odrzucić się przez dużą sumę zmian.
    - Czasy w CSV i klipach pochodzą ze znaczników prezentacji (PTS) klatek,
      nie z założenia `numer klatki / nominalne FPS`. Analiza i skan śnieżenia
-     czytają klatki sekwencyjnie; pomijanie po zdarzeniu nie przelicza już
-     sekund na indeks klatki. Czas trwania pliku pobierany jest przez `ffprobe`.
+     czytają klatki sekwencyjnie; po wykryciu analiza nie pomija kolejnych
+     klatek. Czas trwania pliku pobierany jest przez `ffprobe`.
 5. **Użyj gotowych elementów** z [squirrel_exit_prototype.py](mcrwac/analysis/squirrel_exit_prototype.py): wybór plików po dacie/godzinach (`select_recordings`, `--date`, `--hours`), `--watch` z listą `analyzed.txt`, klipy ffmpeg, `--frame-step`, logowanie `_log`, wzór usługi [squirrel-analysis.service](systemd/squirrel-analysis.service). Nie przenosić lokalizacji otworu (trójkąt komin–szczyt dachu i jego wzorce) ani założeń POE_BRAMA, jeśli kadr jest inny.
 6. **Przejrzyj starsze moduły** `adaptive_dark_detector.py`, `blob_detector.py`, `astro_filter.py`, `segment*.py` i `scripts/motion_detect.py`. Mogą już dotyczyć POE1. Ich przydatności nie sprawdzano.
 
@@ -111,9 +96,9 @@ Kamera może się przesunąć, mogę zadbać by była mniej więcej po środku k
 
 ## Obsługa usługi analizy POE1
 
-Po każdym przeanalizowanym nagraniu usługa odświeża `result` ze wszystkich klipów dnia w
-`.../POE1_sikorki/result_RRRR_MM_DD.mkv` (np. `result_2026_10_31.mkv`); to samo robi
-usługa wiewiórek w `.../POE_BRAMA_wiewiorki/`.
+Usługa sikorek zapisuje raporty CSV oraz listę `analyzed.txt`; nie tworzy
+klipów kandydatów ani dziennego filmu `result_...mkv`. Usługa wiewiórek
+zachowuje własne dotychczasowe generowanie dziennego filmu.
 
 Usługa `poe1-sikorki-analysis` uruchamia tryb `--watch`: analizuje kolejne
 zakończone nagrania POE1 i zapisuje wyniki w

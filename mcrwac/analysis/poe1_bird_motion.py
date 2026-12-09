@@ -20,8 +20,13 @@ import cv2
 import numpy as np
 
 
-# Obszar badania na ciemnym podbiciu dachu; współrzędne dla ROOF_CORNER_REFERENCE.
-DEFAULT_POLYGON = ((1088, 605), (1318, 564), (1462, 1133), (1258, 1187))
+# Stałe obszary detekcji odrysowane z oznaczonego kadru 2560x1440.
+DEFAULT_REGIONS = (
+    ("red", ((1547, 848), (2317, 848), (2317, 1310), (1547, 1310))),
+    ("yellow", ((1849, 510), (1875, 510), (1875, 739), (1849, 739))),
+    ("green", ((1873, 480), (1943, 480), (1943, 514), (1873, 514))),
+)
+DEFAULT_POLYGON = DEFAULT_REGIONS[0][1]
 # Prawy dolny róg dachu na tle nieba; wzorzec to wycinek 160x160 px
 # (od rogu: 110 px w lewo i w górę, 50 px w prawo i w dół).
 ROOF_CORNER_REFERENCE = (1473, 1148)
@@ -35,9 +40,9 @@ ROOF_WIDE_SEARCH_SECONDS = 5.0
 ROOF_MOVE_TOLERANCE_PX = 2
 DEFAULT_LAGS = (1, 3)
 DEFAULT_THRESHOLDS = (12, 20, 32)
+DEFAULT_MERGE_GAP_SECONDS = 3.0
 DEFAULT_CLIP_BEFORE_SECONDS = 1.0
-DEFAULT_CLIP_AFTER_SECONDS = 2.0
-DEFAULT_SKIP_AFTER_SECONDS = 3.0
+DEFAULT_CLIP_AFTER_SECONDS = 3.0
 DEFAULT_ANALYSIS_ROOT = Path("/opt/cameras/recordings/analysis")
 ANALYSIS_SUBDIR = "POE1_sikorki"
 MAX_CHANGED_PIXELS = 5000
@@ -53,6 +58,9 @@ NOISE_CHANGED_FRACTION = 0.015
 NOISE_COARSE_STEP_SECONDS = 60.0
 NOISE_REFINE_TOLERANCE_SECONDS = 2.0
 TWILIGHT_MARGIN = timedelta(minutes=90)
+RegionGeometry = tuple[
+    str, np.ndarray, int, int, int, int, np.ndarray
+]
 
 
 def sun_times(
@@ -359,12 +367,6 @@ class RoofCornerTracker:
         return False
 
 
-def shift_polygon(
-    polygon: Sequence[tuple[int, int]], shift: tuple[int, int]
-) -> list[tuple[int, int]]:
-    return [(x + shift[0], y + shift[1]) for x, y in polygon]
-
-
 @dataclass
 class DetectionSnapshot:
     last_candidate_seconds: float
@@ -373,7 +375,6 @@ class DetectionSnapshot:
     previous_gray: np.ndarray
     current_gray: np.ndarray
     metrics: MotionMetrics
-    shift: tuple[int, int] = (0, 0)
 
 
 def save_roi_visualization(
@@ -599,9 +600,10 @@ def save_candidate_clips(
     intervals: Sequence[dict[str, int | float]],
     video_duration: float,
     before_seconds: float = 1.0,
-    after_seconds: float = 5.0,
+    after_seconds: float = DEFAULT_CLIP_AFTER_SECONDS,
+    merge_gap_seconds: float = DEFAULT_MERGE_GAP_SECONDS,
 ) -> list[Path]:
-    """Save one source-video clip around each merged candidate peak."""
+    """Save continuous source-video clips for merged candidate intervals."""
     return [
         path
         for _, path in save_candidate_clips_for_events(
@@ -611,6 +613,7 @@ def save_candidate_clips(
             video_duration,
             before_seconds,
             after_seconds,
+            merge_gap_seconds,
         )
     ]
 
@@ -621,11 +624,14 @@ def save_candidate_clips_for_events(
     intervals: Sequence[dict[str, int | float]],
     video_duration: float,
     before_seconds: float = 1.0,
-    after_seconds: float = 5.0,
+    after_seconds: float = DEFAULT_CLIP_AFTER_SECONDS,
+    merge_gap_seconds: float = DEFAULT_MERGE_GAP_SECONDS,
 ) -> list[tuple[dict[str, int | float], Path]]:
     """Save one clip per merged event and return (merged event, clip path)."""
     if before_seconds < 0 or after_seconds <= 0:
-        raise ValueError("Clip timing must be non-negative with positive duration")
+        raise ValueError(
+            "Clip timing must be non-negative with positive duration"
+        )
     if not intervals:
         return []
     ffmpeg = shutil.which("ffmpeg")
@@ -634,11 +640,19 @@ def save_candidate_clips_for_events(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     saved_paths: list[tuple[dict[str, int | float], Path]] = []
-    merged = merge_candidate_intervals(intervals, merge_gap_seconds=0.25)
+    merged = merge_candidate_intervals(
+        intervals, merge_gap_seconds=merge_gap_seconds + after_seconds
+    )
     for index, event in enumerate(merged, start=1):
         peak_seconds = float(event["peak_seconds"])
-        start_seconds = max(0.0, peak_seconds - before_seconds)
-        end_seconds = min(video_duration, peak_seconds + after_seconds)
+        detected_start = float(event["start_seconds"])
+        detected_end = float(event["end_seconds"])
+        start_seconds = (
+            max(0.0, detected_start - before_seconds)
+            if index == 1
+            else detected_start
+        )
+        end_seconds = min(video_duration, detected_end + after_seconds)
         duration = end_seconds - start_seconds
         if duration <= 0:
             continue
@@ -798,28 +812,26 @@ def measure_blurred_difference(
 def analyze_video(
     video_path: Path,
     output_path: Path,
-    polygon: Sequence[tuple[int, int]] = DEFAULT_POLYGON,
+    regions: Sequence[
+        tuple[str, Sequence[tuple[int, int]]]
+    ] = DEFAULT_REGIONS,
     lags: Sequence[int] = DEFAULT_LAGS,
     min_component_px: int = 150,
-    merge_gap_seconds: float = 0.25,
-    clips_dir: Path | None = None,
-    clip_before_seconds: float = DEFAULT_CLIP_BEFORE_SECONDS,
-    clip_after_seconds: float = DEFAULT_CLIP_AFTER_SECONDS,
+    merge_gap_seconds: float = DEFAULT_MERGE_GAP_SECONDS,
     noise_filter: bool = True,
-    skip_after_seconds: float = DEFAULT_SKIP_AFTER_SECONDS,
 ) -> int:
     if not lags or any(lag < 1 for lag in lags):
         raise ValueError("Lags must be positive integers")
-    if min_component_px < 1 or merge_gap_seconds < 0:
+    if not regions or min_component_px < 1 or merge_gap_seconds < 0:
         raise ValueError("Invalid candidate grouping parameters")
+    region_names = [name for name, _ in regions]
+    if len(set(region_names)) != len(region_names):
+        raise ValueError("Detection region names must be unique")
 
     capture = cv2.VideoCapture(str(video_path))
     if not capture.isOpened():
         raise RuntimeError(f"Cannot open video: {video_path}")
 
-    if len(polygon) < 3:
-        capture.release()
-        raise ValueError("Polygon must have at least three vertices")
     video_duration = video_duration_seconds(video_path)
     if video_duration <= 0:
         capture.release()
@@ -827,40 +839,56 @@ def analyze_video(
 
     frame_width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
     frame_height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    if any(
-        x < 0 or y < 0 or x >= frame_width or y >= frame_height
-        for x, y in polygon
-    ):
-        capture.release()
-        raise ValueError(
-            f"Polygon {polygon} falls outside frame "
-            f"{frame_width}x{frame_height}"
+    region_data: list[RegionGeometry] = []
+    for region_name, polygon in regions:
+        if len(polygon) < 3:
+            capture.release()
+            raise ValueError(
+                f"Region {region_name!r} must have at least three vertices"
+            )
+        if any(
+            x < 0 or y < 0 or x >= frame_width or y >= frame_height
+            for x, y in polygon
+        ):
+            capture.release()
+            raise ValueError(
+                f"Region {region_name!r} polygon {polygon} falls outside "
+                f"frame {frame_width}x{frame_height}"
+            )
+        polygon_array = np.asarray(polygon, dtype=np.int32)
+        x, y, width, height = cv2.boundingRect(polygon_array)
+        polygon_mask = np.zeros((height, width), dtype=np.uint8)
+        cv2.fillPoly(polygon_mask, [polygon_array - np.array([x, y])], 255)
+        region_data.append(
+            (region_name, polygon_array, x, y, width, height, polygon_mask)
         )
-    polygon_array = np.asarray(polygon, dtype=np.int32)
-    x, y, width, height = cv2.boundingRect(polygon_array)
-    polygon_mask = np.zeros((height, width), dtype=np.uint8)
-    cv2.fillPoly(polygon_mask, [polygon_array - np.array([x, y])], 255)
 
-    tracker = RoofCornerTracker(capture.get(cv2.CAP_PROP_FPS) or 25.0)
-    roi_origin = [x, y]
-    current_shift = (0, 0)
+    union_x = min(region[2] for region in region_data)
+    union_y = min(region[3] for region in region_data)
+    union_right = max(region[2] + region[4] for region in region_data)
+    union_bottom = max(region[3] + region[5] for region in region_data)
+    union_mask = np.zeros(
+        (union_bottom - union_y, union_right - union_x), dtype=np.uint8
+    )
+    for _, polygon_array, *_ in region_data:
+        cv2.fillPoly(
+            union_mask,
+            [polygon_array - np.array([union_x, union_y])],
+            255,
+        )
 
-    def to_roi_gray(frame: np.ndarray) -> np.ndarray:
-        left, top = roi_origin
+    def to_union_gray(frame: np.ndarray) -> np.ndarray:
         return cv2.cvtColor(
-            frame[top : top + height, left : left + width], cv2.COLOR_BGR2GRAY
+            frame[union_y:union_bottom, union_x:union_right], cv2.COLOR_BGR2GRAY
         )
 
-    def apply_shift() -> bool:
-        """Przesuwa ROI za rogiem dachu; False, gdy wyszłoby poza kadr."""
-        nonlocal current_shift
-        shift = tracker.shift
-        left, top = x + shift[0], y + shift[1]
-        if left < 0 or top < 0 or left + width > frame_width or top + height > frame_height:
-            return False
-        roi_origin[:] = [left, top]
-        current_shift = shift
-        return True
+    def to_region_gray(
+        frame: np.ndarray, region: RegionGeometry
+    ) -> np.ndarray:
+        _, _, x, y, width, height, _ = region
+        return cv2.cvtColor(
+            frame[y : y + height, x : x + width], cv2.COLOR_BGR2GRAY
+        )
 
     analysis_ranges = [(0.0, video_duration)]
     if noise_filter:
@@ -870,7 +898,7 @@ def analyze_video(
             start_time, video_duration, *sun
         ):
             noise_samples = sample_noise_fractions(
-                video_path, video_duration, polygon_mask, to_roi_gray
+                video_path, video_duration, union_mask, to_union_gray
             )
             analysis_ranges = find_clean_ranges(
                 lambda seconds: noise_at_seconds(noise_samples, seconds),
@@ -883,58 +911,30 @@ def analyze_video(
                 + ", ".join(f"{b:.0f}-{e:.0f}s" for b, e in analysis_ranges),
                 flush=True,
             )
-    history: deque[np.ndarray] = deque(maxlen=max(lags) + 1)
-    candidates_by_lag: dict[int, list[tuple[float, MotionMetrics]]] = {
-        lag: [] for lag in lags
+    history: deque[list[np.ndarray]] = deque(maxlen=max(lags) + 1)
+    candidates_by_region: dict[
+        str, dict[int, list[tuple[float, MotionMetrics]]]
+    ] = {
+        region_name: {lag: [] for lag in lags}
+        for region_name in region_names
     }
-    visualization_dir = output_path.parent / "visualizations"
-    visual_snapshots: dict[int, DetectionSnapshot] = {}
-    visual_counts = {lag: 0 for lag in lags}
-    visual_names: dict[int, list[str]] = {lag: [] for lag in lags}
-    active_candidate: dict[str, int | float] | None = None
     output_path.parent.mkdir(parents=True, exist_ok=True)
     headers = ["frame", "time_seconds"]
-    for lag in lags:
-        headers.extend(
-            [
-                f"lag{lag}_mean_abs",
-                f"lag{lag}_pixels_gt12",
-                f"lag{lag}_pixels_gt20",
-                f"lag{lag}_pixels_gt32",
-                f"lag{lag}_largest_component_gt20",
-            ]
-        )
-
-    def flush_active_candidate() -> None:
-        nonlocal active_candidate
-        active_candidate = None
-
-    def flush_visual_snapshot(lag: int) -> None:
-        snapshot = visual_snapshots.pop(lag, None)
-        if snapshot is None:
-            return
-        visual_counts[lag] += 1
-        image_path = visualization_dir / (
-            f"{video_path.stem}_lag{lag}_candidate_{visual_counts[lag]:03d}_"
-            f"{elapsed_time_label(snapshot.peak_seconds)}.jpg"
-        )
-        visual_names[lag].append(image_path.name)
-        save_detection_visualization(
-            snapshot.frame,
-            snapshot.previous_gray,
-            snapshot.current_gray,
-            shift_polygon(polygon, snapshot.shift),
-            polygon_mask,
-            lag,
-            snapshot.peak_seconds,
-            snapshot.metrics,
-            image_path,
-        )
+    for region_name in region_names:
+        for lag in lags:
+            headers.extend(
+                [
+                    f"{region_name}_lag{lag}_mean_abs",
+                    f"{region_name}_lag{lag}_pixels_gt12",
+                    f"{region_name}_lag{lag}_pixels_gt20",
+                    f"{region_name}_lag{lag}_pixels_gt32",
+                    f"{region_name}_lag{lag}_largest_component_gt20",
+                ]
+            )
 
     frame_index = 0
     range_index = 0
     range_active = False
-    skip_until_seconds = 0.0
     last_progress_minute = -1
     last_timestamp = -1.0
     try:
@@ -944,7 +944,6 @@ def analyze_video(
             while True:
                 timed_frame = read_timed_frame(capture, video_path)
                 if timed_frame is None:
-                    flush_active_candidate()
                     break
                 frame_seconds, frame = timed_frame
                 if frame_seconds < last_timestamp:
@@ -955,27 +954,11 @@ def analyze_video(
                 last_timestamp = frame_seconds
                 current_frame_index = frame_index
                 frame_index += 1
-                if current_frame_index == 0:
-                    tracker.update(frame)
-                    apply_shift()
-                    print(
-                        f"Roof corner {tracker.corner} "
-                        f"(shift {current_shift}, score {tracker.score:.2f})",
-                        flush=True,
-                    )
-                    save_roi_visualization(
-                        frame,
-                        shift_polygon(polygon, current_shift),
-                        polygon_mask,
-                        visualization_dir / f"{video_path.stem}_roi.jpg",
-                    )
 
                 while (
                     range_index < len(analysis_ranges)
                     and frame_seconds >= analysis_ranges[range_index][1]
                 ):
-                    if range_active:
-                        flush_active_candidate()
                     range_active = False
                     history.clear()
                     range_index += 1
@@ -989,136 +972,41 @@ def analyze_video(
                 if not range_active:
                     range_active = True
                     history.clear()
-                if current_frame_index > 0 and tracker.update(frame):
-                    if apply_shift():
-                        print(
-                            f"[{frame_seconds:.1f}s] Roof corner moved to "
-                            f"{tracker.corner}; ROI shift {current_shift}",
-                            flush=True,
-                        )
-                        history.clear()
-                    else:
-                        tracker.corner = (
-                            ROOF_CORNER_REFERENCE[0] + current_shift[0],
-                            ROOF_CORNER_REFERENCE[1] + current_shift[1],
-                        )
-                if frame_seconds < skip_until_seconds:
-                    history.clear()
-                    continue
 
-                gray = blur_gray(to_roi_gray(frame))
+                grays = [
+                    blur_gray(to_region_gray(frame, region))
+                    for region in region_data
+                ]
                 row: list[float | int] = [
                     current_frame_index,
                     round(frame_seconds, 3),
                 ]
-                frame_candidates: list[tuple[int, MotionMetrics]] = []
-                for lag in lags:
-                    if len(history) >= lag:
-                        metrics = measure_blurred_difference(
-                            history[-lag],
-                            gray,
-                            mask=polygon_mask,
-                            min_component_px=min_component_px,
-                        )
-                        if metrics.largest_component >= min_component_px:
-                            candidates_by_lag[lag].append(
-                                (frame_seconds, metrics)
+                for region_index, region in enumerate(region_data):
+                    region_name, _, _, _, _, _, region_mask = region
+                    gray = grays[region_index]
+                    for lag in lags:
+                        if len(history) >= lag:
+                            metrics = measure_blurred_difference(
+                                history[-lag][region_index],
+                                gray,
+                                mask=region_mask,
+                                min_component_px=min_component_px,
                             )
-                            frame_candidates.append((lag, metrics))
-                            snapshot = visual_snapshots.get(lag)
-                            if (
-                                snapshot is not None
-                                and frame_seconds - snapshot.last_candidate_seconds
-                                > merge_gap_seconds
-                            ):
-                                flush_visual_snapshot(lag)
-                                snapshot = None
-                            if snapshot is None:
-                                visual_snapshots[lag] = DetectionSnapshot(
-                                    last_candidate_seconds=frame_seconds,
-                                    peak_seconds=frame_seconds,
-                                    frame=frame.copy(),
-                                    previous_gray=history[-lag].copy(),
-                                    current_gray=gray.copy(),
-                                    metrics=metrics,
-                                    shift=current_shift,
+                            if metrics.largest_component >= min_component_px:
+                                candidates_by_region[region_name][lag].append(
+                                    (frame_seconds, metrics)
                                 )
-                            else:
-                                snapshot.last_candidate_seconds = frame_seconds
-                                if (
-                                    metrics.largest_component
-                                    > snapshot.metrics.largest_component
-                                ):
-                                    snapshot.peak_seconds = frame_seconds
-                                    snapshot.frame = frame.copy()
-                                    snapshot.previous_gray = history[-lag].copy()
-                                    snapshot.current_gray = gray.copy()
-                                    snapshot.metrics = metrics
-                                    snapshot.shift = current_shift
-                        row.extend(
-                            [
-                                round(metrics.mean_abs_difference, 3),
-                                *metrics.changed_pixels,
-                                metrics.largest_component,
-                            ]
-                        )
-                    else:
-                        row.extend(["", "", "", "", ""])
-                writer.writerow(row)
-                history.append(gray)
-
-                if frame_candidates:
-                    lag, peak = max(
-                        frame_candidates,
-                        key=lambda candidate: candidate[1].largest_component,
-                    )
-                    candidate_time = frame_seconds
-                    if active_candidate is None:
-                        active_candidate = {
-                            "lag_frames": lag,
-                            "start_seconds": candidate_time,
-                            "end_seconds": candidate_time,
-                            "sample_count": 1,
-                            "peak_seconds": candidate_time,
-                            "peak_component_px": peak.largest_component,
-                            "peak_changed_gt12_px": peak.changed_pixels[0],
-                            "peak_changed_gt20_px": peak.changed_pixels[1],
-                            "peak_changed_gt32_px": peak.changed_pixels[2],
-                            "peak_mean_abs": peak.mean_abs_difference,
-                            "last_candidate_seconds": candidate_time,
-                        }
-                    else:
-                        active_candidate["end_seconds"] = candidate_time
-                        active_candidate["last_candidate_seconds"] = candidate_time
-                        active_candidate["sample_count"] = (
-                            int(active_candidate["sample_count"]) + 1
-                        )
-                        if peak.largest_component > int(
-                            active_candidate["peak_component_px"]
-                        ):
-                            active_candidate.update(
-                                {
-                                    "lag_frames": lag,
-                                    "peak_seconds": candidate_time,
-                                    "peak_component_px": peak.largest_component,
-                                    "peak_changed_gt12_px": peak.changed_pixels[0],
-                                    "peak_changed_gt20_px": peak.changed_pixels[1],
-                                    "peak_changed_gt32_px": peak.changed_pixels[2],
-                                    "peak_mean_abs": peak.mean_abs_difference,
-                                }
+                            row.extend(
+                                [
+                                    round(metrics.mean_abs_difference, 3),
+                                    *metrics.changed_pixels,
+                                    metrics.largest_component,
+                                ]
                             )
-                elif active_candidate is not None:
-                    quiet_seconds = (
-                        frame_seconds
-                        - float(active_candidate["last_candidate_seconds"])
-                    )
-                    if quiet_seconds > merge_gap_seconds:
-                        skip_until_seconds = (
-                            float(active_candidate["last_candidate_seconds"])
-                            + skip_after_seconds
-                        )
-                        flush_active_candidate()
-                        history.clear()
+                        else:
+                            row.extend(["", "", "", "", ""])
+                writer.writerow(row)
+                history.append(grays)
 
                 progress_minute = int(frame_seconds // 60)
                 if progress_minute > last_progress_minute:
@@ -1127,15 +1015,12 @@ def analyze_video(
     finally:
         capture.release()
 
-    flush_active_candidate()
-    for lag in lags:
-        flush_visual_snapshot(lag)
-
     events_path = output_path.with_name(
         f"{output_path.stem}_events{output_path.suffix}"
     )
     event_headers = [
         "recording",
+        "region",
         "clip_file",
         "visualization_file",
         "lag_frames",
@@ -1153,66 +1038,54 @@ def analyze_video(
         "decision_reason",
     ]
     decided_events: list[
-        tuple[dict[str, int | float], str, str, float, str]
+        tuple[str, dict[str, int | float], str, str, float]
     ] = []
-    accepted_intervals: list[dict[str, int | float]] = []
-    for lag in lags:
-        intervals = group_motion_candidates(
-            candidates_by_lag[lag],
-            lag,
-            min_component_px,
-            merge_gap_seconds,
-        )
-        if len(intervals) != len(visual_names[lag]):
-            raise RuntimeError(
-                f"Lag {lag}: {len(intervals)} events but "
-                f"{len(visual_names[lag])} detection images"
+    for region_name in region_names:
+        for lag in lags:
+            intervals = group_motion_candidates(
+                candidates_by_region[region_name][lag],
+                lag,
+                min_component_px,
+                merge_gap_seconds,
             )
-        for interval, image_name in zip(intervals, visual_names[lag]):
-            decision, reason, coherent_fraction = classify_candidate(interval)
-            decided_events.append(
-                (interval, decision, reason, coherent_fraction, image_name)
-            )
-            if decision == "interesting":
-                accepted_intervals.append(interval)
+            for interval in intervals:
+                decision, reason, coherent_fraction = classify_candidate(
+                    interval
+                )
+                decided_events.append(
+                    (
+                        region_name,
+                        interval,
+                        decision,
+                        reason,
+                        coherent_fraction,
+                    )
+                )
 
     decided_events.sort(
-        key=lambda item: (float(item[0]["peak_seconds"]), int(item[0]["lag_frames"]))
+        key=lambda item: (
+            float(item[1]["peak_seconds"]),
+            item[0],
+            int(item[1]["lag_frames"]),
+        )
     )
-    clips_output_dir = clips_dir or default_clips_dir(video_path, output_path)
-    saved_clips = save_candidate_clips_for_events(
-        video_path,
-        clips_output_dir,
-        accepted_intervals,
-        video_duration,
-        clip_before_seconds,
-        clip_after_seconds,
-    )
-
-    def clip_name_for(interval: dict[str, int | float]) -> str:
-        for merged_event, clip_path in saved_clips:
-            if float(merged_event["start_seconds"]) <= float(
-                interval["start_seconds"]
-            ) and float(interval["end_seconds"]) <= float(
-                merged_event["end_seconds"]
-            ):
-                return clip_path.name
-        return ""
 
     with events_path.open("w", newline="", encoding="utf-8") as events_file:
         writer = csv.DictWriter(events_file, fieldnames=event_headers)
         writer.writeheader()
-        for interval, decision, reason, coherent_fraction, image_name in (
-            decided_events
-        ):
-            clip_name = (
-                clip_name_for(interval) if decision == "interesting" else ""
-            )
+        for (
+            region_name,
+            interval,
+            decision,
+            reason,
+            coherent_fraction,
+        ) in decided_events:
             writer.writerow(
                 {
                     "recording": video_path.name,
-                    "clip_file": clip_name,
-                    "visualization_file": image_name,
+                    "region": region_name,
+                    "clip_file": "",
+                    "visualization_file": "",
                     **interval,
                     "coherent_area_percent": round(coherent_fraction * 100, 2),
                     "decision": decision,
@@ -1220,51 +1093,42 @@ def analyze_video(
                 }
             )
             print(
-                f"Candidate lag={interval['lag_frames']} "
+                f"Candidate region={region_name} "
+                f"lag={interval['lag_frames']} "
                 f"{interval['start_seconds']:.2f}-"
                 f"{interval['end_seconds']:.2f}s; peak "
                 f"{interval['peak_changed_gt20_px']} changed pixels, "
                 f"{interval['peak_component_px']} px component "
                 f"({coherent_fraction:.1%}); {decision}: {reason}"
-                + (f" -> {clip_name}" if clip_name else "")
             )
 
-    saved_clip_count = len(saved_clips)
     print(f"Candidate intervals: {events_path}")
-    print(f"Saved {saved_clip_count} candidate clips to {clips_output_dir}")
     return frame_index
 
 
 def run_watch(
     camera_dir: Path,
-    polygon: Sequence[tuple[int, int]],
+    regions: Sequence[tuple[str, Sequence[tuple[int, int]]]],
     lags: Sequence[int],
     min_component_px: int,
     merge_gap_seconds: float,
-    clip_before: float,
-    clip_after: float,
     noise_filter: bool,
     poll_seconds: float,
-    skip_after: float,
     days_back: int = 1,
 ) -> None:
-    """Analyze each finished recording once, tracked in POE1_sikorki/analyzed.txt."""
+    """Analyze recordings into CSV reports, tracked by analyzed.txt."""
     from mcrwac.analysis import squirrel_exit_prototype as watcher
 
     def analyze(video: Path) -> None:
-        clips_dir = default_clips_dir(video, video)
+        output_dir = default_clips_dir(video, video)
         analyze_video(
             video,
-            clips_dir / f"{video.stem}_motion.csv",
-            polygon,
+            output_dir / f"{video.stem}_motion.csv",
+            regions,
             lags,
             min_component_px,
             merge_gap_seconds,
-            clips_dir,
-            clip_before,
-            clip_after,
             noise_filter,
-            skip_after,
         )
 
     def terminate(_signum: int, _frame: object) -> None:
@@ -1285,6 +1149,7 @@ def run_watch(
             subdir=ANALYSIS_SUBDIR,
             first_date=date.today() - timedelta(days=days_back),
             newest_day_first=True,
+            update_results=False,
         )
     except KeyboardInterrupt:
         print("Interrupted", flush=True)
@@ -1313,32 +1178,21 @@ def main() -> None:
     parser.add_argument(
         "--output",
         type=Path,
-        help="CSV output path for one file; directory inputs use per-recording CSVs under clips-dir",
+        help="CSV output path for one file; directory inputs use per-recording CSVs",
     )
     parser.add_argument(
+        "--output-dir",
         "--clips-dir",
+        dest="output_dir",
         type=Path,
-        help="directory for candidate clips (default: analysis/<recording-date>)",
-    )
-    parser.add_argument(
-        "--clip-before", type=float, default=DEFAULT_CLIP_BEFORE_SECONDS
-    )
-    parser.add_argument(
-        "--clip-after", type=float, default=DEFAULT_CLIP_AFTER_SECONDS
-    )
-    parser.add_argument(
-        "--skip-after",
-        type=float,
-        default=DEFAULT_SKIP_AFTER_SECONDS,
-        help="seconds of analysis skipped after a detected event",
+        help="directory for CSV analysis reports (default: analysis/<recording-date>)",
     )
     parser.add_argument(
         "--polygon",
         nargs="+",
         type=int,
         metavar="COORD",
-        default=[coordinate for point in DEFAULT_POLYGON for coordinate in point],
-        help="polygon vertices as x1 y1 x2 y2 ... in full-frame pixels",
+        help="override default regions with one polygon: x1 y1 x2 y2 ...",
     )
     parser.add_argument("--lags", nargs="+", type=int, default=DEFAULT_LAGS)
     parser.add_argument(
@@ -1350,8 +1204,8 @@ def main() -> None:
     parser.add_argument(
         "--merge-gap-seconds",
         type=float,
-        default=0.25,
-        help="merge candidate frames separated by at most this gap",
+        default=DEFAULT_MERGE_GAP_SECONDS,
+        help="group candidate frames separated by at most this gap",
     )
     parser.add_argument(
         "--watch",
@@ -1378,24 +1232,25 @@ def main() -> None:
         help="analyze whole files even when the image is full of sensor snow",
     )
     args = parser.parse_args()
-    if len(args.polygon) < 6 or len(args.polygon) % 2:
-        parser.error("--polygon requires at least three x/y coordinate pairs")
-    polygon = list(zip(args.polygon[::2], args.polygon[1::2]))
+    regions = DEFAULT_REGIONS
+    if args.polygon is not None:
+        if len(args.polygon) < 6 or len(args.polygon) % 2:
+            parser.error("--polygon requires at least three x/y coordinate pairs")
+        regions = (
+            ("custom", tuple(zip(args.polygon[::2], args.polygon[1::2]))),
+        )
 
     if args.watch:
         if args.video is not None or args.output is not None:
             parser.error("--watch takes neither a recording nor --output")
         run_watch(
             args.camera_dir,
-            polygon,
+            regions,
             tuple(args.lags),
             args.min_component_px,
             args.merge_gap_seconds,
-            args.clip_before,
-            args.clip_after,
             not args.no_noise_filter,
             args.poll_seconds,
-            args.skip_after,
             args.days_back,
         )
         return
@@ -1412,12 +1267,12 @@ def main() -> None:
         )
         if not recordings:
             parser.error(f"No MKV recordings found in {args.video}")
-        clips_dir = args.clips_dir or default_clips_dir(
+        output_dir = args.output_dir or default_clips_dir(
             recordings[0], args.video
         )
         failures: list[tuple[Path, str]] = []
         for index, recording in enumerate(recordings, start=1):
-            output_path = clips_dir / f"{recording.stem}_motion.csv"
+            output_path = output_dir / f"{recording.stem}_motion.csv"
             print(
                 f"[{index}/{len(recordings)}] Processing {recording}",
                 flush=True,
@@ -1426,15 +1281,11 @@ def main() -> None:
                 frame_count = analyze_video(
                     recording,
                     output_path,
-                    polygon,
+                    regions,
                     tuple(args.lags),
                     args.min_component_px,
                     args.merge_gap_seconds,
-                    clips_dir,
-                    args.clip_before,
-                    args.clip_after,
                     not args.no_noise_filter,
-                    args.skip_after,
                 )
                 print(
                     f"Completed {recording.name}: {frame_count} frames",
@@ -1446,7 +1297,7 @@ def main() -> None:
 
         print(
             f"Batch complete: {len(recordings) - len(failures)} succeeded, "
-            f"{len(failures)} failed; clips and CSVs in {clips_dir}",
+            f"{len(failures)} failed; CSV reports in {output_dir}",
             flush=True,
         )
         if failures:
@@ -1458,15 +1309,11 @@ def main() -> None:
     frame_count = analyze_video(
         args.video,
         args.output,
-        polygon,
+        regions,
         tuple(args.lags),
         args.min_component_px,
         args.merge_gap_seconds,
-        args.clips_dir,
-        args.clip_before,
-        args.clip_after,
         not args.no_noise_filter,
-        args.skip_after,
     )
     print(f"Analyzed {frame_count} frames; measurements: {args.output}")
 

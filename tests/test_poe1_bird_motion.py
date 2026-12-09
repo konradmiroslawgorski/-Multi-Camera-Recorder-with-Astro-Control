@@ -8,14 +8,13 @@ import cv2
 import numpy as np
 
 from mcrwac.analysis.poe1_bird_motion import (
+    DEFAULT_REGIONS,
     MotionMetrics,
     ROOF_CORNER_REFERENCE,
     ROOF_TEMPLATE_BEFORE,
     ROOF_TEMPLATE_FILE,
     RoofCornerTracker,
-    DEFAULT_CLIP_AFTER_SECONDS,
-    DEFAULT_CLIP_BEFORE_SECONDS,
-    DEFAULT_SKIP_AFTER_SECONDS,
+    DEFAULT_MERGE_GAP_SECONDS,
     analyze_video,
     classify_candidate,
     default_clips_dir,
@@ -30,6 +29,25 @@ from mcrwac.analysis.poe1_bird_motion import (
 
 
 class Poe1BirdMotionTests(unittest.TestCase):
+    def test_default_regions_match_the_three_marked_rectangles(self) -> None:
+        self.assertEqual(
+            DEFAULT_REGIONS,
+            (
+                (
+                    "red",
+                    ((1547, 848), (2317, 848), (2317, 1310), (1547, 1310)),
+                ),
+                (
+                    "yellow",
+                    ((1849, 510), (1875, 510), (1875, 739), (1849, 739)),
+                ),
+                (
+                    "green",
+                    ((1873, 480), (1943, 480), (1943, 514), (1873, 514)),
+                ),
+            ),
+        )
+
     def test_identical_frames_have_no_change(self) -> None:
         frame = np.full((40, 50), 100, dtype=np.uint8)
 
@@ -177,6 +195,34 @@ class Poe1BirdMotionTests(unittest.TestCase):
         self.assertEqual(merged[0]["peak_seconds"], 2.4)
         self.assertEqual(merged[0]["sample_count"], 9)
 
+    def test_merges_groups_through_three_second_tail_and_next_gap(self) -> None:
+        intervals = [
+            {
+                "lag_frames": 1,
+                "start_seconds": start,
+                "end_seconds": end,
+                "sample_count": 1,
+                "peak_seconds": start,
+                "peak_component_px": 200,
+            }
+            for start, end in [
+                (1, 4),
+                (9, 13),
+                (19, 21),
+                (29, 29),
+                (37, 37),
+                (43, 43),
+            ]
+        ]
+
+        merged = merge_candidate_intervals(intervals, merge_gap_seconds=6.0)
+
+        self.assertEqual(len(merged), 3)
+        self.assertEqual(
+            [(event["start_seconds"], event["end_seconds"]) for event in merged],
+            [(1, 21), (29, 29), (37, 43)],
+        )
+
     def test_elapsed_time_label_is_relative_mm_ss(self) -> None:
         self.assertEqual(elapsed_time_label(424.0), "07_04")
         self.assertEqual(elapsed_time_label(3599.9), "59_59")
@@ -238,9 +284,13 @@ class Poe1BirdMotionTests(unittest.TestCase):
             Path("/opt/cameras/recordings/analysis/2026-10-28/POE1_sikorki"),
         )
 
-    def test_events_inside_skip_window_make_one_clip(self) -> None:
+    def test_full_scan_checks_each_region_without_writing_media_outputs(self) -> None:
         fps, seconds = 10, 60
-        polygon = [(20, 20), (100, 20), (100, 80), (20, 80)]
+        regions = (
+            ("red", ((20, 20), (70, 20), (70, 70), (20, 70))),
+            ("yellow", ((80, 20), (130, 20), (130, 70), (80, 70))),
+            ("green", ((20, 75), (70, 75), (70, 98), (20, 98))),
+        )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             video = root / "2026-10-28" / "05-00-00.mkv"
@@ -251,74 +301,68 @@ class Poe1BirdMotionTests(unittest.TestCase):
             )
             for index in range(fps * seconds):
                 frame = np.full((100, 160, 3), 60, dtype=np.uint8)
-                if index // fps in (10, 12, 40):
-                    frame[40:60, 40:60] = 220
+                second = index // fps
+                if 10 <= second < 12:
+                    frame[30:50, 30:50] = 220
+                elif 20 <= second < 22:
+                    frame[30:50, 90:110] = 220
+                elif 40 <= second < 42:
+                    frame[78:96, 30:50] = 220
                 writer.write(frame)
             writer.release()
             video.write_bytes(avi.read_bytes())
-            clips = root / "clips"
+            output_dir = root / "analysis"
 
             analyze_video(
                 video,
-                clips / "motion.csv",
-                polygon,
+                output_dir / "motion.csv",
+                regions,
                 min_component_px=150,
-                clips_dir=clips,
                 noise_filter=False,
-                skip_after_seconds=3.0,
             )
 
-            names = sorted(path.name for path in clips.glob("*_candidate_*"))
-            self.assertEqual(len(names), 2, names)
-            with (clips / "motion_events.csv").open(newline="") as events_file:
+            with (output_dir / "motion_events.csv").open(
+                newline=""
+            ) as events_file:
                 decisions = list(csv.DictReader(events_file))
             self.assertTrue(decisions)
+            self.assertEqual(
+                {event["region"] for event in decisions},
+                {"red", "yellow", "green"},
+            )
             self.assertTrue(
                 all(event["decision"] == "interesting" for event in decisions)
             )
-            self.assertIn("decision_reason", decisions[0])
-            peaks = [float(event["peak_seconds"]) for event in decisions]
-            self.assertEqual(peaks, sorted(peaks))
-            self.assertEqual(
-                {event["clip_file"] for event in decisions}, set(names)
-            )
-            for event in decisions:
-                self.assertTrue(
-                    (clips / "visualizations" / event["visualization_file"]).exists()
-                )
-
-            first_clip = cv2.VideoCapture(str(clips / names[0]))
-            event_visible_at_peak = False
-            while True:
-                ok, frame = first_clip.read()
-                if not ok:
-                    break
-                clip_seconds = (
-                    first_clip.get(cv2.CAP_PROP_POS_MSEC) / 1000
-                )
-                if 0.9 <= clip_seconds <= 1.5 and frame[50, 50, 0] > 150:
-                    event_visible_at_peak = True
-                    break
-            first_clip.release()
             self.assertTrue(
-                event_visible_at_peak,
-                "The clip around the CSV peak must contain the changed object",
+                all(
+                    not event["clip_file"] and not event["visualization_file"]
+                    for event in decisions
+                )
+            )
+            with (output_dir / "motion.csv").open(
+                newline=""
+            ) as measurement_file:
+                measurements = list(csv.reader(measurement_file))
+            self.assertEqual(len(measurements), fps * seconds + 1)
+            headers = measurements[0]
+            self.assertTrue(
+                any(header.startswith("red_lag1_") for header in headers)
+            )
+            self.assertTrue(
+                any(header.startswith("yellow_lag1_") for header in headers)
+            )
+            self.assertTrue(
+                any(header.startswith("green_lag1_") for header in headers)
+            )
+            self.assertFalse(
+                any(
+                    path.suffix.lower() in {".jpg", ".mkv"}
+                    for path in output_dir.rglob("*")
+                )
             )
 
-            visualizations = clips / "visualizations"
-            self.assertTrue((visualizations / "05-00-00_roi.jpg").is_file())
-            detection_images = list(
-                visualizations.glob("05-00-00_lag*_candidate_*.jpg")
-            )
-            self.assertTrue(detection_images)
-            image = cv2.imread(str(detection_images[0]))
-            self.assertIsNotNone(image)
-
-    def test_default_clip_is_three_seconds_with_3s_skip(self) -> None:
-        self.assertEqual(DEFAULT_SKIP_AFTER_SECONDS, 3.0)
-        self.assertEqual(
-            DEFAULT_CLIP_BEFORE_SECONDS + DEFAULT_CLIP_AFTER_SECONDS, 3.0
-        )
+    def test_default_merge_gap(self) -> None:
+        self.assertEqual(DEFAULT_MERGE_GAP_SECONDS, 3.0)
 
 
 class RoofCornerTrackerTests(unittest.TestCase):
