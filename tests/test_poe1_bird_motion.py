@@ -16,6 +16,7 @@ from mcrwac.analysis.poe1_bird_motion import (
     RoofCornerTracker,
     DEFAULT_MERGE_GAP_SECONDS,
     analyze_video,
+    build_daily_motion_result,
     classify_candidate,
     default_clips_dir,
     elapsed_time_label,
@@ -24,26 +25,19 @@ from mcrwac.analysis.poe1_bird_motion import (
     recording_start,
     group_motion_candidates,
     merge_candidate_intervals,
+    measure_background_changes,
     measure_difference,
 )
 
 
 class Poe1BirdMotionTests(unittest.TestCase):
-    def test_default_regions_match_the_three_marked_rectangles(self) -> None:
+    def test_default_region_matches_the_orange_marked_rectangle(self) -> None:
         self.assertEqual(
             DEFAULT_REGIONS,
             (
                 (
-                    "red",
-                    ((1547, 848), (2317, 848), (2317, 1310), (1547, 1310)),
-                ),
-                (
-                    "yellow",
-                    ((1849, 510), (1875, 510), (1875, 739), (1849, 739)),
-                ),
-                (
-                    "green",
-                    ((1873, 480), (1943, 480), (1943, 514), (1873, 514)),
+                    "orange",
+                    ((1681, 359), (2219, 359), (2219, 1397), (1681, 1397)),
                 ),
             ),
         )
@@ -73,6 +67,8 @@ class Poe1BirdMotionTests(unittest.TestCase):
             metrics.changed_pixels[1], metrics.changed_pixels[2]
         )
         self.assertGreater(metrics.largest_component, 50)
+        self.assertGreater(metrics.largest_component_width, 0)
+        self.assertGreater(metrics.largest_component_height, 0)
 
     def test_mask_excludes_motion_outside_polygon(self) -> None:
         previous = np.full((40, 50), 100, dtype=np.uint8)
@@ -86,6 +82,26 @@ class Poe1BirdMotionTests(unittest.TestCase):
         self.assertEqual(metrics.mean_abs_difference, 0)
         self.assertEqual(metrics.changed_pixels, (0, 0, 0))
         self.assertEqual(metrics.largest_component, 0)
+
+    def test_background_metrics_count_elongated_changes_outside_rois(self) -> None:
+        previous = np.zeros((100, 100, 3), dtype=np.uint8)
+        current = previous.copy()
+        cv2.line(current, (20, 20), (20, 39), (255, 255, 255), 1)
+        cv2.line(current, (30, 60), (49, 60), (255, 255, 255), 1)
+        cv2.rectangle(current, (70, 70), (79, 79), (255, 255, 255), -1)
+        cv2.line(current, (5, 10), (5, 30), (255, 255, 255), 1)
+        background_mask = np.full((100, 100), 255, dtype=np.uint8)
+        background_mask[:, :10] = 0
+
+        metrics = measure_background_changes(
+            previous, current, background_mask
+        )
+
+        self.assertGreater(metrics.changed_pixels, 0)
+        self.assertEqual(metrics.elongated_component_count, 2)
+        self.assertGreater(metrics.elongated_pixels, 0)
+        self.assertGreater(metrics.elongated_fraction, 0)
+        self.assertLess(metrics.elongated_fraction, 1)
 
     def test_rejects_mismatched_frames(self) -> None:
         with self.assertRaises(ValueError):
@@ -335,6 +351,15 @@ class Poe1BirdMotionTests(unittest.TestCase):
             )
             self.assertTrue(
                 all(
+                    event["peak_component_width_px"]
+                    and event["peak_component_height_px"]
+                    and event["background_elongated_component_count"]
+                    is not None
+                    for event in decisions
+                )
+            )
+            self.assertTrue(
+                all(
                     not event["clip_file"] and not event["visualization_file"]
                     for event in decisions
                 )
@@ -360,6 +385,110 @@ class Poe1BirdMotionTests(unittest.TestCase):
                     for path in output_dir.rglob("*")
                 )
             )
+
+    def test_daily_result_uses_only_interesting_grouped_intervals(self) -> None:
+        fps, seconds = 10, 20
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            day_name = "2026-10-28"
+            camera_dir = root / "recordings"
+            recording_dir = camera_dir / day_name
+            recording_dir.mkdir(parents=True)
+            source_avi = root / "source.avi"
+            writer = cv2.VideoWriter(
+                str(source_avi),
+                cv2.VideoWriter_fourcc(*"MJPG"),
+                fps,
+                (160, 100),
+            )
+            for index in range(fps * seconds):
+                writer.write(np.full((100, 160, 3), index % 255, np.uint8))
+            writer.release()
+            source = recording_dir / "05-00-00.mkv"
+            source.write_bytes(source_avi.read_bytes())
+
+            analysis_dir = root / "analysis" / day_name / "POE1_sikorki"
+            analysis_dir.mkdir(parents=True)
+            with (analysis_dir / "05-00-00_motion_events.csv").open(
+                "w", newline="", encoding="utf-8"
+            ) as events_file:
+                writer = csv.DictWriter(
+                    events_file,
+                    fieldnames=[
+                        "recording",
+                        "decision",
+                        "lag_frames",
+                        "start_seconds",
+                        "end_seconds",
+                        "sample_count",
+                        "peak_seconds",
+                        "peak_component_px",
+                        "background_changed_gt20_px",
+                        "background_elongated_component_count",
+                    ],
+                )
+                writer.writeheader()
+                for (
+                    start,
+                    end,
+                    decision,
+                    peak_component_px,
+                    background_changed,
+                    elongated_components,
+                ) in [
+                    (2, 3, "interesting", 200, 1200, 5),
+                    (5, 5, "interesting", 300, 4000, 4),
+                    (15, 15, "interesting", 400, 300, 2),
+                    (18, 19, "rejected", 500, 6000, 12),
+                ]:
+                    writer.writerow(
+                        {
+                            "recording": source.name,
+                            "decision": decision,
+                            "lag_frames": 1,
+                            "start_seconds": start,
+                            "end_seconds": end,
+                            "sample_count": 1,
+                            "peak_seconds": start,
+                            "peak_component_px": peak_component_px,
+                            "background_changed_gt20_px": background_changed,
+                            "background_elongated_component_count": (
+                                elongated_components
+                            ),
+                        }
+                    )
+
+            result = build_daily_motion_result(camera_dir, analysis_dir)
+
+            self.assertEqual(
+                result, analysis_dir / "result_2026_10_28.mkv"
+            )
+            self.assertEqual(result.stat().st_mode & 0o777, 0o664)
+            capture = cv2.VideoCapture(str(result))
+            self.assertTrue(capture.isOpened())
+            duration = (
+                capture.get(cv2.CAP_PROP_FRAME_COUNT)
+                / capture.get(cv2.CAP_PROP_FPS)
+            )
+            self.assertAlmostEqual(duration, 11.0, delta=0.25)
+            has_opad, first_frame = capture.read()
+            self.assertTrue(has_opad)
+            white_text_pixels = np.count_nonzero(
+                np.all(first_frame[10:80, 10:220] > 245, axis=2)
+            )
+            self.assertGreater(white_text_pixels, 0)
+            for _ in range(180):
+                has_dry_frame, dry_frame = capture.read()
+            self.assertTrue(has_dry_frame)
+            dry_white_pixels = np.count_nonzero(
+                np.all(dry_frame[10:80, 10:220] > 245, axis=2)
+            )
+            self.assertEqual(dry_white_pixels, 0)
+            self.assertEqual(
+                {path.name for path in analysis_dir.glob("*.mkv")},
+                {"result_2026_10_28.mkv"},
+            )
+            capture.release()
 
     def test_default_merge_gap(self) -> None:
         self.assertEqual(DEFAULT_MERGE_GAP_SECONDS, 3.0)

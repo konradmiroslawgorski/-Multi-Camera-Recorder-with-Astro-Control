@@ -20,11 +20,9 @@ import cv2
 import numpy as np
 
 
-# Stałe obszary detekcji odrysowane z oznaczonego kadru 2560x1440.
+# Stały obszar detekcji odrysowany z pomarańczowej ramki na kadrze 2560x1440.
 DEFAULT_REGIONS = (
-    ("red", ((1547, 848), (2317, 848), (2317, 1310), (1547, 1310))),
-    ("yellow", ((1849, 510), (1875, 510), (1875, 739), (1849, 739))),
-    ("green", ((1873, 480), (1943, 480), (1943, 514), (1873, 514))),
+    ("orange", ((1681, 359), (2219, 359), (2219, 1397), (1681, 1397))),
 )
 DEFAULT_POLYGON = DEFAULT_REGIONS[0][1]
 # Prawy dolny róg dachu na tle nieba; wzorzec to wycinek 160x160 px
@@ -43,6 +41,11 @@ DEFAULT_THRESHOLDS = (12, 20, 32)
 DEFAULT_MERGE_GAP_SECONDS = 3.0
 DEFAULT_CLIP_BEFORE_SECONDS = 1.0
 DEFAULT_CLIP_AFTER_SECONDS = 3.0
+BACKGROUND_STREAK_SAMPLE_SECONDS = 5.0
+BACKGROUND_STREAK_MIN_LENGTH_PX = 6
+BACKGROUND_STREAK_MIN_ASPECT_RATIO = 3.0
+BACKGROUND_PRECIPITATION_MIN_CHANGED_PIXELS = 1000
+BACKGROUND_PRECIPITATION_MIN_ELONGATED_COMPONENTS = 5
 DEFAULT_ANALYSIS_ROOT = Path("/opt/cameras/recordings/analysis")
 ANALYSIS_SUBDIR = "POE1_sikorki"
 MAX_CHANGED_PIXELS = 5000
@@ -288,6 +291,17 @@ class MotionMetrics:
     mean_abs_difference: float
     changed_pixels: tuple[int, ...]
     largest_component: int
+    largest_component_width: int = 0
+    largest_component_height: int = 0
+    component_count: int = 0
+
+
+@dataclass(frozen=True)
+class BackgroundChangeMetrics:
+    changed_pixels: int
+    elongated_component_count: int
+    elongated_pixels: int
+    elongated_fraction: float
 
 
 def _edge_map(gray: np.ndarray) -> np.ndarray:
@@ -520,6 +534,22 @@ def group_motion_candidates(
                 "peak_changed_gt20_px": peak.changed_pixels[1],
                 "peak_changed_gt32_px": peak.changed_pixels[2],
                 "peak_mean_abs": peak.mean_abs_difference,
+                "peak_component_width_px": peak.largest_component_width,
+                "peak_component_height_px": peak.largest_component_height,
+                "peak_component_aspect_ratio": (
+                    max(
+                        peak.largest_component_width,
+                        peak.largest_component_height,
+                    )
+                    / min(
+                        peak.largest_component_width,
+                        peak.largest_component_height,
+                    )
+                    if peak.largest_component_width
+                    and peak.largest_component_height
+                    else 0.0
+                ),
+                "peak_component_count": peak.component_count,
             }
         )
     return intervals
@@ -580,6 +610,14 @@ def merge_candidate_intervals(
         current["sample_count"] = int(current["sample_count"]) + int(
             event["sample_count"]
         )
+        if (
+            "precipitation_detected" in current
+            or "precipitation_detected" in event
+        ):
+            current["precipitation_detected"] = int(
+                bool(current.get("precipitation_detected", 0))
+                or bool(event.get("precipitation_detected", 0))
+            )
         if int(event["peak_component_px"]) > int(current["peak_component_px"]):
             for key, value in event.items():
                 if key.startswith("peak_") or key == "lag_frames":
@@ -737,6 +775,200 @@ def default_clips_dir(video_path: Path, output_path: Path) -> Path:
     return output_path.parent
 
 
+def build_daily_motion_result(
+    camera_dir: Path, analysis_dir: Path
+) -> Path | None:
+    """Rebuild the daily result from accepted intervals in completed event CSVs."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise RuntimeError("ffmpeg is required to build the daily result")
+
+    day_name = analysis_dir.parent.name
+    recording_dir = camera_dir / day_name
+    intervals_by_video: dict[Path, list[dict[str, int | float]]] = {}
+    for events_path in sorted(analysis_dir.glob("*_motion_events.csv")):
+        with events_path.open(newline="", encoding="utf-8") as events_file:
+            for row in csv.DictReader(events_file):
+                if row.get("decision") != "interesting":
+                    continue
+                recording_name = row.get("recording", "")
+                video_path = recording_dir / recording_name
+                if not recording_name:
+                    raise ValueError(
+                        f"Missing recording name in {events_path}"
+                    )
+                if not video_path.is_file():
+                    print(
+                        f"Skipping daily result source that is no longer "
+                        f"available: {video_path}",
+                        flush=True,
+                    )
+                    continue
+                interval = {
+                    "lag_frames": int(row["lag_frames"]),
+                    "start_seconds": float(row["start_seconds"]),
+                    "end_seconds": float(row["end_seconds"]),
+                    "sample_count": int(row["sample_count"]),
+                    "peak_seconds": float(row["peak_seconds"]),
+                    "peak_component_px": int(row["peak_component_px"]),
+                    "precipitation_detected": int(
+                        int(row.get("background_changed_gt20_px") or 0)
+                        >= BACKGROUND_PRECIPITATION_MIN_CHANGED_PIXELS
+                        and int(
+                            row.get(
+                                "background_elongated_component_count"
+                            )
+                            or 0
+                        )
+                        >= BACKGROUND_PRECIPITATION_MIN_ELONGATED_COMPONENTS
+                    ),
+                }
+                intervals_by_video.setdefault(video_path, []).append(interval)
+
+    ordered_videos = sorted(
+        intervals_by_video,
+        key=lambda path: recording_start(path) or datetime.min,
+    )
+    segments_by_video: list[
+        tuple[Path, list[tuple[float, float, bool]]]
+    ] = []
+    for video_path in ordered_videos:
+        duration = video_duration_seconds(video_path)
+        if duration <= 0:
+            raise RuntimeError(f"Invalid video duration: {video_path}")
+        grouped = merge_candidate_intervals(
+            intervals_by_video[video_path],
+            merge_gap_seconds=(
+                DEFAULT_MERGE_GAP_SECONDS + DEFAULT_CLIP_AFTER_SECONDS
+            ),
+        )
+        segments: list[tuple[float, float, bool]] = []
+        for event in grouped:
+            start = max(
+                0.0,
+                float(event["start_seconds"]) - DEFAULT_CLIP_BEFORE_SECONDS,
+            )
+            end = min(
+                duration,
+                float(event["end_seconds"]) + DEFAULT_CLIP_AFTER_SECONDS,
+            )
+            if end > start:
+                segments.append(
+                    (
+                        start,
+                        end,
+                        bool(event.get("precipitation_detected", 0)),
+                    )
+                )
+        if segments:
+            segments_by_video.append((video_path, segments))
+
+    if not segments_by_video:
+        print(
+            f"No accepted motion intervals available for {day_name}; "
+            "daily result was not changed",
+            flush=True,
+        )
+        return None
+
+    filter_parts: list[str] = []
+    segment_labels: list[str] = []
+    segment_index = 0
+    command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
+    for input_index, (video_path, segments) in enumerate(segments_by_video):
+        command.extend(["-i", str(video_path)])
+        if len(segments) == 1:
+            split_labels = [f"[{input_index}:v]"]
+        else:
+            split_labels = [
+                f"[src{input_index}_{index}]"
+                for index in range(len(segments))
+            ]
+            filter_parts.append(
+                f"[{input_index}:v]split={len(segments)}"
+                + "".join(split_labels)
+            )
+        for (
+            (start, end, precipitation_detected),
+            source_label,
+        ) in zip(segments, split_labels):
+            label = f"[segment{segment_index}]"
+            segment_filter = (
+                f"{source_label}trim=start={start:.6f}:end={end:.6f},"
+                "setpts=PTS-STARTPTS,fps=25,format=yuv420p,setsar=1"
+            )
+            if precipitation_detected:
+                segment_filter += (
+                    ",drawtext=text=OPAD:fontcolor=white:fontsize=36:"
+                    "borderw=2:bordercolor=black:x=24:y=24"
+                )
+            filter_parts.append(f"{segment_filter}{label}")
+            segment_labels.append(label)
+            segment_index += 1
+    filter_parts.append(
+        "".join(segment_labels)
+        + f"concat=n={len(segment_labels)}:v=1:a=0[result]"
+    )
+
+    analysis_dir.mkdir(parents=True, exist_ok=True)
+    result_path = analysis_dir / f"result_{day_name.replace('-', '_')}.mkv"
+    with tempfile.NamedTemporaryFile(
+        prefix=".poe1-result-",
+        suffix=".mkv",
+        dir=analysis_dir,
+        delete=False,
+    ) as temporary_output:
+        temporary_output_path = Path(temporary_output.name)
+    with tempfile.NamedTemporaryFile(
+        prefix=".poe1-filter-",
+        suffix=".txt",
+        mode="w",
+        encoding="utf-8",
+        dir=analysis_dir,
+        delete=False,
+    ) as filter_file:
+        filter_path = Path(filter_file.name)
+        filter_file.write(";\n".join(filter_parts))
+
+    command.extend(
+        [
+            "-filter_complex_script",
+            str(filter_path),
+            "-map",
+            "[result]",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-threads",
+            "2",
+            "-f",
+            "matroska",
+            str(temporary_output_path),
+        ]
+    )
+    try:
+        completed = subprocess.run(
+            command, capture_output=True, text=True, check=False
+        )
+        if completed.returncode != 0:
+            raise RuntimeError(
+                f"ffmpeg failed to build daily result {result_path}: "
+                f"{completed.stderr.strip()}"
+            )
+        os.chmod(temporary_output_path, 0o664)
+        os.replace(temporary_output_path, result_path)
+    finally:
+        temporary_output_path.unlink(missing_ok=True)
+        filter_path.unlink(missing_ok=True)
+
+    print(f"Saved daily result {result_path}", flush=True)
+    return result_path
+
+
 def measure_difference(
     previous_gray: np.ndarray,
     current_gray: np.ndarray,
@@ -792,20 +1024,87 @@ def measure_blurred_difference(
         difference, component_threshold, cv2.CMP_GT
     )
     largest_component = 0
+    largest_component_width = 0
+    largest_component_height = 0
+    component_count = 0
     if min_component_px <= 0 or cv2.countNonZero(component_mask) >= min_component_px:
         count, _, stats, _ = cv2.connectedComponentsWithStats(
             component_mask, connectivity=8
         )
-        largest_component = max(
-            (int(stats[index, cv2.CC_STAT_AREA]) for index in range(1, count)),
-            default=0,
+        component_count = count - 1
+        largest_index = max(
+            range(1, count),
+            key=lambda index: int(stats[index, cv2.CC_STAT_AREA]),
+            default=None,
         )
+        if largest_index is not None:
+            largest_component = int(stats[largest_index, cv2.CC_STAT_AREA])
+            largest_component_width = int(
+                stats[largest_index, cv2.CC_STAT_WIDTH]
+            )
+            largest_component_height = int(
+                stats[largest_index, cv2.CC_STAT_HEIGHT]
+            )
     return MotionMetrics(
         mean_abs_difference=float(
             np.mean(difference if mask is None else difference[mask > 0])
         ),
         changed_pixels=changed_pixels,
         largest_component=largest_component,
+        largest_component_width=largest_component_width,
+        largest_component_height=largest_component_height,
+        component_count=component_count,
+    )
+
+
+def measure_background_changes(
+    previous_frame: np.ndarray,
+    current_frame: np.ndarray,
+    background_mask: np.ndarray,
+) -> BackgroundChangeMetrics:
+    """Measure changed and elongated components outside detection regions."""
+    if (
+        previous_frame.shape != current_frame.shape
+        or previous_frame.ndim != 3
+        or previous_frame.shape[2] != 3
+    ):
+        raise ValueError("Frames must be matching BGR images")
+    if background_mask.shape != previous_frame.shape[:2]:
+        raise ValueError("Background mask must match frame dimensions")
+
+    previous_gray = blur_gray(cv2.cvtColor(previous_frame, cv2.COLOR_BGR2GRAY))
+    current_gray = blur_gray(cv2.cvtColor(current_frame, cv2.COLOR_BGR2GRAY))
+    difference = cv2.absdiff(previous_gray, current_gray)
+    difference = cv2.bitwise_and(difference, difference, mask=background_mask)
+    changed_mask = cv2.compare(difference, 20, cv2.CMP_GT)
+    changed_pixels = cv2.countNonZero(changed_mask)
+    if changed_pixels == 0:
+        return BackgroundChangeMetrics(0, 0, 0, 0.0)
+
+    count, _, stats, _ = cv2.connectedComponentsWithStats(
+        changed_mask, connectivity=8
+    )
+    elongated_component_count = 0
+    elongated_pixels = 0
+    for index in range(1, count):
+        area = int(stats[index, cv2.CC_STAT_AREA])
+        width = int(stats[index, cv2.CC_STAT_WIDTH])
+        height = int(stats[index, cv2.CC_STAT_HEIGHT])
+        long_side = max(width, height)
+        short_side = max(min(width, height), 1)
+        if (
+            long_side >= BACKGROUND_STREAK_MIN_LENGTH_PX
+            and long_side / short_side
+            >= BACKGROUND_STREAK_MIN_ASPECT_RATIO
+        ):
+            elongated_component_count += 1
+            elongated_pixels += area
+
+    return BackgroundChangeMetrics(
+        changed_pixels=changed_pixels,
+        elongated_component_count=elongated_component_count,
+        elongated_pixels=elongated_pixels,
+        elongated_fraction=elongated_pixels / changed_pixels,
     )
 
 
@@ -876,6 +1175,11 @@ def analyze_video(
             [polygon_array - np.array([union_x, union_y])],
             255,
         )
+    background_mask = np.full(
+        (frame_height, frame_width), 255, dtype=np.uint8
+    )
+    for _, polygon_array, *_ in region_data:
+        cv2.fillPoly(background_mask, [polygon_array], 0)
 
     def to_union_gray(frame: np.ndarray) -> np.ndarray:
         return cv2.cvtColor(
@@ -918,6 +1222,9 @@ def analyze_video(
         region_name: {lag: [] for lag in lags}
         for region_name in region_names
     }
+    background_metrics_by_frame: dict[float, BackgroundChangeMetrics] = {}
+    latest_background_metrics: BackgroundChangeMetrics | None = None
+    last_background_sample_seconds = float("-inf")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     headers = ["frame", "time_seconds"]
     for region_name in region_names:
@@ -937,6 +1244,7 @@ def analyze_video(
     range_active = False
     last_progress_minute = -1
     last_timestamp = -1.0
+    previous_full_frame: np.ndarray | None = None
     try:
         with output_path.open("w", newline="", encoding="utf-8") as csv_file:
             writer = csv.writer(csv_file)
@@ -954,6 +1262,8 @@ def analyze_video(
                 last_timestamp = frame_seconds
                 current_frame_index = frame_index
                 frame_index += 1
+                previous_frame = previous_full_frame
+                previous_full_frame = frame
 
                 while (
                     range_index < len(analysis_ranges)
@@ -996,6 +1306,37 @@ def analyze_video(
                                 candidates_by_region[region_name][lag].append(
                                     (frame_seconds, metrics)
                                 )
+                                if frame_seconds not in background_metrics_by_frame:
+                                    if (
+                                        latest_background_metrics is None
+                                        or frame_seconds
+                                        - last_background_sample_seconds
+                                        >= BACKGROUND_STREAK_SAMPLE_SECONDS
+                                    ):
+                                        if previous_frame is None:
+                                            raise RuntimeError(
+                                                "Cannot measure background "
+                                                "changes without a previous "
+                                                "frame"
+                                            )
+                                        latest_background_metrics = (
+                                            measure_background_changes(
+                                                previous_frame,
+                                                frame,
+                                                background_mask,
+                                            )
+                                        )
+                                        last_background_sample_seconds = (
+                                            frame_seconds
+                                        )
+                                    if latest_background_metrics is None:
+                                        raise RuntimeError(
+                                            "Background metrics were not "
+                                            "initialized for a candidate"
+                                        )
+                                    background_metrics_by_frame[
+                                        frame_seconds
+                                    ] = latest_background_metrics
                             row.extend(
                                 [
                                     round(metrics.mean_abs_difference, 3),
@@ -1033,6 +1374,14 @@ def analyze_video(
         "peak_changed_gt20_px",
         "peak_changed_gt32_px",
         "peak_mean_abs",
+        "peak_component_width_px",
+        "peak_component_height_px",
+        "peak_component_aspect_ratio",
+        "peak_component_count",
+        "background_changed_gt20_px",
+        "background_elongated_component_count",
+        "background_elongated_pixels",
+        "background_elongated_fraction",
         "coherent_area_percent",
         "decision",
         "decision_reason",
@@ -1049,6 +1398,30 @@ def analyze_video(
                 merge_gap_seconds,
             )
             for interval in intervals:
+                background_metrics = background_metrics_by_frame.get(
+                    float(interval["peak_seconds"])
+                )
+                if background_metrics is None:
+                    raise RuntimeError(
+                        "Missing background metrics for candidate peak at "
+                        f"{interval['peak_seconds']}"
+                    )
+                interval.update(
+                    {
+                        "background_changed_gt20_px": (
+                            background_metrics.changed_pixels
+                        ),
+                        "background_elongated_component_count": (
+                            background_metrics.elongated_component_count
+                        ),
+                        "background_elongated_pixels": (
+                            background_metrics.elongated_pixels
+                        ),
+                        "background_elongated_fraction": (
+                            background_metrics.elongated_fraction
+                        ),
+                    }
+                )
                 decision, reason, coherent_fraction = classify_candidate(
                     interval
                 )
@@ -1099,7 +1472,14 @@ def analyze_video(
                 f"{interval['end_seconds']:.2f}s; peak "
                 f"{interval['peak_changed_gt20_px']} changed pixels, "
                 f"{interval['peak_component_px']} px component "
-                f"({coherent_fraction:.1%}); {decision}: {reason}"
+                f"{interval['peak_component_width_px']}x"
+                f"{interval['peak_component_height_px']} px "
+                f"({coherent_fraction:.1%}); background "
+                f"{interval['background_changed_gt20_px']} changed px, "
+                f"{interval['background_elongated_component_count']} "
+                f"elongated components/"
+                f"{interval['background_elongated_pixels']} px; "
+                f"{decision}: {reason}"
             )
 
     print(f"Candidate intervals: {events_path}")
@@ -1116,7 +1496,7 @@ def run_watch(
     poll_seconds: float,
     days_back: int = 1,
 ) -> None:
-    """Analyze recordings into CSV reports, tracked by analyzed.txt."""
+    """Analyze recordings and refresh their accepted daily result."""
     from mcrwac.analysis import squirrel_exit_prototype as watcher
 
     def analyze(video: Path) -> None:
@@ -1130,6 +1510,7 @@ def run_watch(
             merge_gap_seconds,
             noise_filter,
         )
+        build_daily_motion_result(camera_dir, output_dir)
 
     def terminate(_signum: int, _frame: object) -> None:
         raise SystemExit(0)

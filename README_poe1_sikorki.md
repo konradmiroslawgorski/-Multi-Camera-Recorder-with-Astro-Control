@@ -4,8 +4,9 @@
 
 1. **Zdefiniuj cel jednym zdaniem.** Co ma wykryć kamera POE1 (obiekt, zdarzenie, pora dnia) i co ma się stać po wykryciu: klip, powiadomienie ntfy, tylko CSV?
 : Jest budka, mniej więcej prostokątna, do znalezienia; trzeba wykrywać małe
-ptaki siadające na niej i na jej krawędziach. Aktualny wynik to raporty CSV
-bez zapisywania klipów MKV ani obrazów JPG.
+ptaki siadające na niej i na jej krawędziach. Wynikiem jest raport CSV oraz
+dzienny film wynikowy, odświeżany po każdym ukończonym nagraniu. Nie są
+zapisywane osobne klipy kandydatów ani obrazy JPG.
 2. **Zbierz 5–10 próbek.** Pliki z wykrytym zdarzeniem, bez niego i trudne (noc, deszcz, zmiana oświetlenia). Każdy z krótkim opisem, co dzieje się w której sekundzie. To najważniejszy krok, bo bez prawdy odniesienia nie da się stroić ani sprawdzić fałszywych alarmów.
 Przykładowe obrazki dostaniesz... pytanie czy musza to być klatki filmu czy wystarczy pełny printscreen - dużo łatwiej dla mnie!
 3. **Zbadaj kadr przed pisaniem kodu.** Ruch kamery, rozmiar obiektu, oświetlenie, stałe obszary. Z tego ma wynikać metoda (różnica tła, detekcja ruchu, model), a nie z założeń z POE_BRAMA.
@@ -37,19 +38,31 @@ Kamera może się przesunąć, mogę zadbać by była mniej więcej po środku k
      ```
      Otrzymasz `/tmp/poe1-review.csv` i `/tmp/poe1-review_events.csv`.
      Analiza skanuje wszystkie klatki; kandydaci oddzieleni przerwą do 3 s
-     tworzą jedną grupę. Każdy z trzech stałych obszarów jest oceniany
-     niezależnie, tymi samymi progami i opóźnieniami `--lags 1 3`.
-     Domyślne prostokąty dla kadru 2560×1440 to:
-     czerwony `(1547,848)-(2317,1310)`, żółty `(1849,510)-(1875,739)`
-     i zielony `(1873,480)-(1943,514)`. Nie są przesuwane za kamerą.
+     tworzą jedną grupę. Jeden stały obszar detekcji jest oceniany tymi samymi
+     progami i opóźnieniami `--lags 1 3`; detekcja w poprzednich żółtym i
+     zielonym obszarze jest wyłączona.
+     Domyślny prostokąt dla kadru 2560×1440 to pomarańczowy
+     `(1681,359)-(2219,1397)`. Nie jest przesuwany za kamerą.
      Można zastąpić je jednym własnym wielokątem przez
      `--polygon x1 y1 x2 y2 x3 y3 ...`.
      Domyślny katalog raportów CSV to
      `/opt/cameras/recordings/analysis/<data-z-katalogu-nagrania>/POE1_sikorki/`;
      można go zmienić przez `--output-dir` (alias `--clips-dir`).
-     Nie są zapisywane obrazy podglądu, klipy kandydatów ani dzienny film
-     `result_...mkv`. Wiersze zdarzeń zawierają nazwę obszaru, czasy początku
-     i końca, szczytową zmianę, decyzję i powód; kolumny `clip_file` oraz
+     Nie są zapisywane obrazy podglądu ani osobne klipy kandydatów.
+     Po ukończeniu każdego nagrania usługa przebudowuje dzienny
+     `result_RRRR_MM_DD.mkv` z zaakceptowanych fragmentów dostępnych raportów.
+     Grupuje zdarzenia do 6 s od końca poprzedniej detekcji (3 s ogona i
+     maksymalnie 3 s przerwy), zachowuje ciągły materiał w grupie, dodaje 3 s
+     po ostatniej detekcji i 1 s przed każdą grupą w każdym nagraniu.
+     Wiersze zdarzeń zawierają nazwę obszaru, czasy początku i końca,
+     szczytową zmianę, rozmiar jej spójnego obszaru oraz decyzję i powód.
+     Diagnostyczne kolumny `background_*` mierzą poza ROI zmienione piksele
+     oraz wydłużone składowe (stosunek boków ramki co najmniej 3:1 i długość
+     co najmniej 6 px). Gdy w próbce jest co najmniej 1000 zmienionych pikseli
+     i 5 wydłużonych składowych, wynikowy fragment dostaje biały napis `OPAD`
+     z ciemnym obrysem w lewym górnym rogu. To oznaczenie nie odrzuca ani nie
+     zmienia detekcji ruchu. Pomiary są liczone przy wykryciach, najwyżej raz
+     na 5 s; bliskie zdarzenia współdzielą ostatnią próbkę. `clip_file` i
      `visualization_file` pozostają puste.
      Aby po kolei przetworzyć wszystkie pliki MKV z katalogu, podaj katalog
      zamiast pojedynczego nagrania (raporty CSV trafią do katalogu analizy):
@@ -63,7 +76,7 @@ Kamera może się przesunąć, mogę zadbać by była mniej więcej po środku k
      mierzy udział zmienionych pikseli w sumie trzech obszarów (mediana z 5 par klatek;
      próg 1,5%, czysty obraz dzienny <0,5%). Próbkuje co 60 s, a granice
      śnieg/czysto zawęża wyszukiwaniem binarnym (do ~2 s). Analizowane są
-     tylko czyste      fragmenty, w logu: `Noise scan ...`. Pliki z samego dnia
+     tylko czyste fragmenty, w logu: `Noise scan ...`. Pliki z samego dnia
      pomija skan; `--no-noise-filter` go wyłącza.
    - Każdy przedział kandydujący jest oceniany na szczytowej klatce. Liczba
      zmienionych pikseli oznacza tu piksele, których jasność zmieniła się o
@@ -96,9 +109,10 @@ Kamera może się przesunąć, mogę zadbać by była mniej więcej po środku k
 
 ## Obsługa usługi analizy POE1
 
-Usługa sikorek zapisuje raporty CSV oraz listę `analyzed.txt`; nie tworzy
-klipów kandydatów ani dziennego filmu `result_...mkv`. Usługa wiewiórek
-zachowuje własne dotychczasowe generowanie dziennego filmu.
+Usługa sikorek zapisuje raporty CSV oraz listę `analyzed.txt`; po każdym
+ukończonym nagraniu odświeża dzienny `result_...mkv`. Nie tworzy osobnych
+klipów kandydatów ani obrazów JPG. Usługa wiewiórek zachowuje własne
+dotychczasowe generowanie dziennego filmu.
 
 Usługa `poe1-sikorki-analysis` uruchamia tryb `--watch`: analizuje kolejne
 zakończone nagrania POE1 i zapisuje wyniki w
